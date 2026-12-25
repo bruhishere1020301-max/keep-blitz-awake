@@ -1,0 +1,30 @@
+name: keep-blitz-awake
+
+# Free, no credit card: run this in a PUBLIC GitHub repo.
+# GitHub Actions gives unlimited minutes for public repos, and the ubuntu
+# runner already has Google Chrome installed. Every ~10 minutes it loads
+# https://omnimodels.prod.page/ in headless Chrome (a real browser visit is
+# what wakes/keeps awake a blitz.cloud free app; curl/uptime monitors do not).
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'   # every 10 min (UTC). GitHub can delay scheduled runs a few minutes.
+  workflow_dispatch:          # manual "Run workflow" button for a one-off test.
+
+jobs:
+  visit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Open OmniModels in headless Chrome, then report health
+        run: |
+          CHROME=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)
+          echo "chrome: $CHROME"
+          if [ -n "$CHROME" ]; then
+            "$CHROME" --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
+              --user-data-dir=/tmp/keepblitz --virtual-time-budget=15000 --dump-dom \
+              "https://omnimodels.prod.page/" > /dev/null 2>&1 || true
+          fi
+          sleep 3
+          code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' https://omnimodels.prod.page/api/health || true)
+          echo "health: $code   (200 = awake, 503 = still asleep)"
