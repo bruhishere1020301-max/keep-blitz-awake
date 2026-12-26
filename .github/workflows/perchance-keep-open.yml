@@ -1,0 +1,92 @@
+name: perchance-keep-open
+
+# Keeps https://perchance.org/api-gen open in headless Google Chrome so the
+# page's MQTT image API bridge (perchance/api/n878vbm0ije9wwvais53/req) stays
+# online 24/7. Free, no credit card: public GitHub repos get unlimited Actions
+# minutes and the ubuntu runner has Google Chrome preinstalled.
+#
+# How the 24/7 chain works
+# ------------------------
+# A GitHub-hosted job is hard-limited to 6 hours, so one run can't hold the
+# page forever. Instead every run holds it open for ~5h50m and the workflow's
+# concurrency group keeps ONE pending run waiting at all times:
+#   * GitHub keeps at most 1 running + 1 pending run per concurrency group
+#   * a newly queued run replaces the pending one (so nothing piles up)
+#   * the moment the running job ends, the pending run starts within seconds
+# Runs are queued every 10 minutes by the OmniModels Worker Cron Trigger
+# (workflow_dispatch API) and by the best-effort `schedule:` below.
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perchance-keep-open
+  cancel-in-progress: false
+
+jobs:
+  keep-open:
+    runs-on: ubuntu-latest
+    # Hard job limit is 360 min; the hold loop exits at ~350 min so the job
+    # always ends by itself. The pending run then takes over.
+    timeout-minutes: 357
+    steps:
+      - name: Hold api-gen open in headless Chrome (~5h50m)
+        run: |
+          set -u
+          TARGET="${TARGET_URL:-https://perchance.org/api-gen}"
+          CHROME=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)
+          echo "chrome: $CHROME"
+          if [ -z "$CHROME" ]; then echo "no chrome on runner"; exit 1; fi
+          VER=$("$CHROME" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+          UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${VER} Safari/537.36"
+          echo "ua: $UA"
+
+          start_chrome() {
+            "$CHROME" --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
+              --user-agent="$UA" \
+              --user-data-dir=/tmp/perchance-profile \
+              --remote-debugging-port=9222 \
+              --no-first-run --no-default-browser-check \
+              --disable-background-timer-throttling \
+              --disable-backgrounding-occluded-windows \
+              --disable-renderer-backgrounding \
+              --disable-features=CalculateNativeWinOcclusion \
+              "$TARGET" >> /tmp/chrome.log 2>&1 &
+            CHROME_PID=$!
+          }
+
+          start_chrome
+          echo "chrome pid: $CHROME_PID"
+          sleep 25
+
+          HOLD_SECONDS=21000   # 5h50m
+          START=$(date +%s)
+          TICK=0
+          while :; do
+            NOW=$(date +%s)
+            ELAPSED=$((NOW - START))
+            if [ "$ELAPSED" -ge "$HOLD_SECONDS" ]; then break; fi
+            if ! kill -0 "$CHROME_PID" 2>/dev/null; then
+              echo "chrome exited at ${ELAPSED}s - restarting"
+              start_chrome
+              echo "new chrome pid: $CHROME_PID"
+              sleep 15
+            fi
+            if [ $((TICK % 5)) -eq 0 ]; then
+              PAGES=$(curl -s -m 10 http://127.0.0.1:9222/json/list \
+                | grep -oE '"title": *"[^"]*"' | head -3 | tr '\n' ' ')
+              echo "[${ELAPSED}s] pages: ${PAGES}"
+            fi
+            TICK=$((TICK + 1))
+            sleep 60
+          done
+
+          echo "hold complete after ${ELAPSED}s - closing chrome (the pending run takes over)"
+          kill "$CHROME_PID" 2>/dev/null || true
+          sleep 3
+          tail -n 5 /tmp/chrome.log || true
