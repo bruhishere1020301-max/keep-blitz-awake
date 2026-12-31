@@ -1,0 +1,56 @@
+name: wake-test
+
+# One-off diagnostic: try two "more human" visit variants against the blitz
+# sleep gate and print the health after each. Run manually (workflow_dispatch).
+#
+# V1: headless Chrome with the UA Client-Hint leak and navigator.webdriver
+#     turned off (the --user-agent flag alone leaves sec-ch-ua: "HeadlessChrome").
+# V2: fully headful Chrome under xvfb — a normal browser on a virtual display.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Test wake variants
+        run: |
+          set -u
+          CHROME=$(command -v google-chrome || command -v google-chrome-stable || true)
+          echo "chrome: $CHROME"
+          VER=$("$CHROME" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+          UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${VER} Safari/537.36"
+          URL="https://omnimodels.prod.page/"
+          health() { curl -s -o /dev/null -m 20 -w '%{http_code}' https://omnimodels.prod.page/api/health || true; }
+
+          echo "start health: $(health)"
+
+          echo "=== V1: headless + UA-CH disabled + AutomationControlled off"
+          "$CHROME" --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
+            --user-agent="$UA" \
+            --disable-blink-features=AutomationControlled \
+            --disable-features=UserAgentClientHint,CalculateNativeWinOcclusion \
+            --user-data-dir=/tmp/v1 --window-size=1280,800 \
+            --virtual-time-budget=20000 --dump-dom "$URL" > /dev/null 2>&1 || true
+          sleep 15
+          echo "V1 health: $(health)"
+
+          echo "=== V2: headful chrome under xvfb"
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get update -qq >/dev/null 2>&1 || true
+            sudo apt-get install -y -qq xvfb >/dev/null 2>&1 || true
+          fi
+          echo "xvfb-run: $(command -v xvfb-run || echo missing)"
+          xvfb-run -a "$CHROME" --no-sandbox --disable-gpu --disable-dev-shm-usage \
+            --user-agent="$UA" --user-data-dir=/tmp/v2 --window-size=1280,800 --no-first-run \
+            "$URL" > /tmp/v2.log 2>&1 &
+          CPID=$!
+          sleep 30
+          kill "$CPID" 2>/dev/null || true
+          pkill -f "user-data-dir=/tmp/v2" 2>/dev/null || true
+          sleep 10
+          echo "V2 health: $(health)"
+          echo "--- xvfb chrome log tail:"
+          tail -n 5 /tmp/v2.log 2>/dev/null || true
