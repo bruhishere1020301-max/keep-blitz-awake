@@ -1,10 +1,9 @@
 name: keep-blitz-awake
 
 # Free, no credit card: run this in a PUBLIC GitHub repo.
-# GitHub Actions gives unlimited minutes for public repos, and the ubuntu
-# runner already has Google Chrome installed. Every ~10 minutes it loads
-# https://omnimodels.prod.page/ in headless Chrome (a real browser visit is
-# what wakes/keeps awake a blitz.cloud free app; curl/uptime monitors do not).
+# blitz.cloud rejects headless Chrome that leaks sec-ch-ua: "HeadlessChrome"
+# or navigator.webdriver=true. This workflow runs real Google Chrome under
+# xvfb (virtual display, not headless) and falls back to stealth headless.
 
 on:
   schedule:
@@ -16,18 +15,38 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Open OmniModels in headless Chrome, then report health
+      - name: Open OmniModels in real Chrome (xvfb), then report health
         run: |
+          set -u
           CHROME=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)
           echo "chrome: $CHROME"
+          URL="https://omnimodels.prod.page/"
           if [ -n "$CHROME" ]; then
             VER=$("$CHROME" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -1)
             UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${VER} Safari/537.36"
             echo "ua: $UA"
-            "$CHROME" --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
-              --user-agent="$UA" \
-              --user-data-dir=/tmp/keepblitz --virtual-time-budget=15000 --dump-dom \
-              "https://omnimodels.prod.page/" > /dev/null 2>&1 || true
+            if ! command -v xvfb-run >/dev/null 2>&1; then
+              sudo apt-get update -qq >/dev/null 2>&1 || true
+              sudo apt-get install -y -qq xvfb >/dev/null 2>&1 || true
+            fi
+            if command -v xvfb-run >/dev/null 2>&1; then
+              echo "mode: xvfb-headful"
+              xvfb-run -a "$CHROME" --no-sandbox --disable-gpu --disable-dev-shm-usage \
+                --user-agent="$UA" --disable-blink-features=AutomationControlled \
+                --user-data-dir=/tmp/keepblitz --window-size=1280,800 --no-first-run \
+                "$URL" > /tmp/chrome.log 2>&1 &
+              CPID=$!
+              sleep 25
+              kill "$CPID" 2>/dev/null || true
+              pkill -f "user-data-dir=/tmp/keepblitz" 2>/dev/null || true
+            else
+              echo "mode: headless-stealth"
+              "$CHROME" --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
+                --user-agent="$UA" --disable-blink-features=AutomationControlled \
+                --disable-features=UserAgentClientHint,CalculateNativeWinOcclusion \
+                --user-data-dir=/tmp/keepblitz --virtual-time-budget=15000 --dump-dom \
+                "$URL" > /dev/null 2>&1 || true
+            fi
           fi
           sleep 12
           code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' https://omnimodels.prod.page/api/health || true)
